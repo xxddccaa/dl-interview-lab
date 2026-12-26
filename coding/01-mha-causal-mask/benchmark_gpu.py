@@ -124,8 +124,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--flash-only",
         action="store_true",
         help=(
-            "Force PyTorch SDPA to use FlashAttention via SDPBackend.FLASH_ATTENTION; "
-            "fails instead of falling back to math or memory-efficient kernels."
+            "Allow only SDPBackend.FLASH_ATTENTION for PyTorch SDPA; "
+            "fails instead of falling back to any other backend."
         ),
     )
     return parser

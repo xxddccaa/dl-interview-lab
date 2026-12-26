@@ -851,3 +851,24 @@ def test_multihead_attention_autocast_keeps_fp32_work_precision():
         for parameter in model.parameters():
             assert parameter.grad is not None
             assert torch.isfinite(parameter.grad).all()
+
+
+def test_autocast_keeps_av_matmul_fp32_precision():
+    value = 1.0001
+    q = torch.zeros((1, 1, 1, 1), dtype=torch.float32, requires_grad=True)
+    k = torch.zeros((1, 1, 1, 1), dtype=torch.float32, requires_grad=True)
+    v = torch.full((1, 1, 1, 1), value, dtype=torch.float32, requires_grad=True)
+
+    with torch.autocast("cpu", dtype=torch.float16):
+        context, weights = scaled_dot_product_attention_manual(q, k, v)
+        assert context.dtype == torch.float32
+        assert weights.dtype == torch.float32
+        torch.testing.assert_close(weights, torch.ones_like(weights), atol=0.0, rtol=0.0)
+        torch.testing.assert_close(
+            context, torch.full_like(context, value), atol=1e-6, rtol=0.0
+        )
+
+        (context * 1.5).sum().backward()
+        assert v.grad is not None
+        assert torch.isfinite(v.grad).all()
+        torch.testing.assert_close(v.grad, torch.full_like(v.grad, 1.5), atol=1e-6, rtol=0.0)

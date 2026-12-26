@@ -36,7 +36,7 @@ Multi-Head Attention（MHA）几乎是大模型算法岗手撕代码的第一道
 | FlashAttention 为什么省显存？ | Eager attention 会在 HBM 物化 $[B,H,T,T]$ 的 scores/weights，注意力矩阵本身占 $O(BHT^2)$，加上 Q/K/V/context 等 $O(BTD)$，总激活为 $O(BHT^2+BTD)$；FlashAttention 把 Q/K/V 分块搬进 SRAM，用 online softmax 分块累加，不物化完整 $T \times T$ 矩阵，反向重算注意力，激活降到 $O(BHTd_k)=O(BTD)$ 级别，同时减少 HBM 读写。 |
 | Causal mask 的 `diagonal` 怎么取？$T_q \ne T_k$ 呢？ | 保留位置满足 $j \le i$：`torch.ones((T_q, T_k), dtype=torch.bool).tril(diagonal=0)`；等价于把 `diagonal=1` 的上三角全部置为 $-\infty$。PyTorch SDPA 的 `is_causal=True` 在非方阵下也遵循同一规则，本文单测覆盖了 $T_q \ne T_k$ 的逐元素对拍。 |
 | bool mask 与 float mask 分别是什么语义？ | bool：`True`=保留可关注、`False`=屏蔽（与 PyTorch SDPA 对齐）；float 加性：`0.0`=保留、$-\infty$=屏蔽。2D `[B, T_k]` 优先按 key padding mask 解释，作用于所有 head 和 query 位置；其余任意形状只要可广播到 `[B, H, T_q, T_k]`（如 `[T_k]`、`[T_q, T_k]`、`[H, T_q, T_k]`、`[B, 1, T_q, T_k]`）都支持。 |
-| 手写实现与 SDPA 数值一致吗？ | 数学定义一致。fp32 常规用例（纯函数与 `MultiHeadAttention` 的 causal、bool padding mask、padding+causal 组合及可广播 bool mask）对 SDPA 用 `atol=1e-5, rtol=0`；模块的 float 加性 mask 用例只做手写 float 路径 vs 手写 bool 路径对拍（`atol=1e-6`），不直接对 SDPA；半精度纯函数回归对 SDPA 的容差按 dtype 区分：加性偏置精度用例用 fp16 `atol=1e-3`、bf16 `atol=1e-2`，大分数/全屏蔽用例两者均用 `atol=1e-3, rtol=0`。计算区禁用外层 autocast，使手写版在 `torch.autocast` 下仍按 fp32 工作精度计算并保持输入 dtype 返回。本机 PyTorch 2.16 CPU 上 profiler 对 $T=64/128$ 记录到的是 `aten::_scaled_dot_product_flash_attention_for_cpu`（CPU 融合内核，不是 CUDA FlashAttention 的 HBM/SRAM 路径），差异来自内核选择、浮点舍入与累加顺序。 |
+| 手写实现与 SDPA 数值一致吗？ | 数学定义一致。fp32 下，causal 与普通 bool padding mask 在纯函数和 `MultiHeadAttention` 两条路径都直接对拍 PyTorch SDPA（`atol=1e-5, rtol=0`）；padding+causal 组合的直接对拍在模块测试，通用可广播 bool mask 的直接对拍在纯函数测试（同样 `atol=1e-5, rtol=0`）。模块与可广播用例中的 float 加性 mask 只做手写 float 路径 vs 手写 bool 路径对拍（`atol=1e-6`），不直接对 SDPA；半精度纯函数回归对 SDPA 的容差按 dtype 区分：加性偏置精度用例用 fp16 `atol=1e-3`、bf16 `atol=1e-2`，大分数/全屏蔽用例两者均用 `atol=1e-3, rtol=0`。计算区禁用外层 autocast，使手写版在 `torch.autocast` 下仍按 fp32 工作精度计算并保持输入 dtype 返回。本机 PyTorch 2.16 CPU 上 profiler 对 $T=64/128$ 记录到的是 `aten::_scaled_dot_product_flash_attention_for_cpu`（CPU 融合内核，不是 CUDA FlashAttention 的 HBM/SRAM 路径），差异来自内核选择、浮点舍入与累加顺序。 |
 
 ## 2. 张量 Shape 变换全图
 
@@ -65,7 +65,7 @@ flowchart LR
 | 换轴 | `.transpose(1, 2)` | `[B, H, T, d_k]` | 把 `H` 放到 `T` 前面，方便每个 head 独立做 `T×T` 注意力；通常变为非连续（`H=1` 或 `T=1` 等退化情形除外） |
 | 打分 | `q @ k.transpose(-2, -1) / sqrt(d_k)` | `[B, H, T_q, T_k]` | 半精度输入的 Q/K/V 先提升到 fp32 再计算；内层维度是 `d_k`，缩放因子只与 `d_k` 有关 |
 | 掩码 + Softmax | mask 置 $-\infty$，`softmax(dim=-1)` | `[B, H, T_q, T_k]` | float mask 与 softmax 保持 fp32 工作精度；归一化发生在最后一维（key 维）；全 masked 行单独处理 |
-| 加权求和 | `attn_weights @ v` | `[B, H, T_q, d_k]` | 每个 query 对所有 key 的 value 做凸组合；$T_q$ 与 $T_k$ 可不同 |
+| 加权求和 | `attn_weights @ v` | `[B, H, T_q, d_k]` | 仅当未应用 dropout 且该行至少有一个有效 key 时，`attn_weights` 行和为 1，才是对所有 key value 的凸组合；全屏蔽行行和为 0，训练态 dropout 会改变行和（如单 key、`dropout_p=0.5` 时可为 0 或 2）；$T_q$ 与 $T_k$ 可不同 |
 | 合头 | `.transpose(1, 2).contiguous().view(B, T, D)` | `[B, T, D]` | 先换回 `[B, T, H, d_k]`，再合并 `H` 与 `d_k`；是否必须拷贝取决于 stride，`H>1 且 T>1` 时通常需要 `contiguous()`，`H=1` 或 `T=1` 等可能无需拷贝 |
 | 输出投影 | `out_proj(context)` | `[B, T, D]` | 把不同 head 的信息混合后映射回模型维度，便于残差连接 |
 
@@ -181,9 +181,9 @@ class MultiHeadAttention(nn.Module):
 
 半精度回归：`test_low_precision_large_scores_and_fully_masked_do_not_overflow`（fp16/bf16 参数化）覆盖 $d_k=64$、$Q=K=32$、$V=1$ 时 causal 前向与梯度不溢出、以及全 $-\infty$ 浮点 mask 下输出与 Q/K/V 梯度有限且严格为零；`test_low_precision_keeps_float32_additive_mask_precision`（fp16/bf16 参数化）覆盖分数 512 叠加 fp32 偏置 `[0, 0.2]` 时仍保留 $0.5498$ 附近的概率，不会像旧实现那样提前降精度成 $0.5$。
 
-autocast 回归：`test_autocast_keeps_large_score_and_fully_masked_work_precision`（fp32/fp16 参数化）与 `test_multihead_attention_autocast_keeps_fp32_work_precision` 在外层 `torch.autocast("cpu", dtype=torch.float16)` 内复跑同组大分数 causal、全 $-\infty$ 浮点 mask 与 FP32 参数 MHA，并结合非零上游梯度反传；验证计算区禁用 autocast 后，`QK^T`、softmax 与 `AV` 仍按声明精度执行且梯度有限。
+autocast 回归：`test_autocast_keeps_large_score_and_fully_masked_work_precision`（fp32/fp16 参数化）与 `test_multihead_attention_autocast_keeps_fp32_work_precision` 在外层 `torch.autocast("cpu", dtype=torch.float16)` 内复跑同组大分数 causal、全 $-\infty$ 浮点 mask 与 FP32 参数 MHA，并结合非零上游梯度反传；验证计算区禁用 autocast 后，`QK^T`、softmax 与 `AV` 仍按声明精度执行且梯度有限。`test_autocast_keeps_av_matmul_fp32_precision` 另以单 key、FP32 `V=1.0001` 检验外层 CPU FP16 autocast 下 `AV` 仍输出 `1.0001`（若把 `AV` 移出禁用区会退化为 `1.0`）。
 
-Dropout 只在 `dropout_p > 0.0 and training` 时通过 `F.dropout(attn_weights, p=dropout_p, training=True)` 作用在 softmax 之后的权重上，随后再与 `V` 相乘；`eval()` 或 `dropout=0.0` 时完全关闭，保证数值对齐测试可复现。生产版 `mha.py` 额外校验 `0.0 <= dropout_p < 1.0` 与 `0.0 <= dropout < 1.0`，越界抛出 `ValueError`。
+Dropout 只在 `dropout_p > 0.0 and training` 时通过 `F.dropout(attn_weights, p=dropout_p, training=True)` 作用在 softmax 之后的权重上，随后再与 `V` 相乘；`eval()` 或 `dropout=0.0` 时完全关闭，保证数值对齐测试可复现。由于 dropout 作用在 softmax 之后且不重新归一化，训练态该行权重和不再保证为 1（单 key 时可为 0 或 2）；只有未应用 dropout 且至少有一个有效 key 的行权重和为 1，全屏蔽行权重和为 0。生产版 `mha.py` 额外校验 `0.0 <= dropout_p < 1.0` 与 `0.0 <= dropout < 1.0`，越界抛出 `ValueError`。
 
 ### 3.5 加权求和、合头与输出投影
 
@@ -308,7 +308,7 @@ softmax 的输入幅度与 $d_k$ 无关，训练更稳定。
 
 ## 5. 实跑单测、CPU 基准与时间/空间复杂度分析
 
-### 5.1 实跑单测：51 passed
+### 5.1 实跑单测：52 passed
 
 测试环境为 Python 3.12.12、PyTorch 2.16.0、pytest 9.2.0，本机无 CUDA，全部用例在 CPU 上确定性运行（每组随机用例均固定 `torch.manual_seed`）。在仓库根目录执行：
 
@@ -323,7 +323,7 @@ pytest -v coding/01-mha-causal-mask/test_mha.py
 platform darwin -- Python 3.12.12, pytest-9.2.0, pluggy-1.7.0 -- <venv>/bin/python
 cachedir: .pytest_cache
 rootdir: <repo-root>
-collecting ... collected 51 items
+collecting ... collected 52 items
 
 coding/01-mha-causal-mask/test_mha.py::test_pure_function_shapes_and_causal_mask PASSED [  1%]
 coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_output_shapes PASSED [  3%]
@@ -338,49 +338,50 @@ coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_matches_sdpa[Tru
 coding/01-mha-causal-mask/test_mha.py::test_bool_padding_mask_matches_sdpa PASSED [ 21%]
 coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_matches_sdpa_with_bool_padding_mask PASSED [ 23%]
 coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_causal_isolation_is_exact[0] PASSED [ 25%]
-coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_causal_isolation_is_exact[2] PASSED [ 27%]
-coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_causal_isolation_is_exact[5] PASSED [ 29%]
-coding/01-mha-causal-mask/test_mha.py::test_pure_function_causal_isolation_is_exact PASSED [ 31%]
-coding/01-mha-causal-mask/test_mha.py::test_padding_and_causal_mask_combination PASSED [ 33%]
-coding/01-mha-causal-mask/test_mha.py::test_float_additive_mask_matches_bool_mask PASSED [ 35%]
-coding/01-mha-causal-mask/test_mha.py::test_fully_masked_rows_are_finite_and_zero[bool] PASSED [ 37%]
-coding/01-mha-causal-mask/test_mha.py::test_fully_masked_rows_are_finite_and_zero[float] PASSED [ 39%]
-coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_fully_masked_rows_gradients_are_finite PASSED [ 41%]
-coding/01-mha-causal-mask/test_mha.py::test_sequence_lengths_match_sdpa_and_causal_weights[1] PASSED [ 43%]
-coding/01-mha-causal-mask/test_mha.py::test_sequence_lengths_match_sdpa_and_causal_weights[7] PASSED [ 45%]
-coding/01-mha-causal-mask/test_mha.py::test_sequence_lengths_match_sdpa_and_causal_weights[16] PASSED [ 47%]
-coding/01-mha-causal-mask/test_mha.py::test_sequence_lengths_match_sdpa_and_causal_weights[33] PASSED [ 49%]
+coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_causal_isolation_is_exact[2] PASSED [ 26%]
+coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_causal_isolation_is_exact[5] PASSED [ 28%]
+coding/01-mha-causal-mask/test_mha.py::test_pure_function_causal_isolation_is_exact PASSED [ 30%]
+coding/01-mha-causal-mask/test_mha.py::test_padding_and_causal_mask_combination PASSED [ 32%]
+coding/01-mha-causal-mask/test_mha.py::test_float_additive_mask_matches_bool_mask PASSED [ 34%]
+coding/01-mha-causal-mask/test_mha.py::test_fully_masked_rows_are_finite_and_zero[bool] PASSED [ 36%]
+coding/01-mha-causal-mask/test_mha.py::test_fully_masked_rows_are_finite_and_zero[float] PASSED [ 38%]
+coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_fully_masked_rows_gradients_are_finite PASSED [ 40%]
+coding/01-mha-causal-mask/test_mha.py::test_sequence_lengths_match_sdpa_and_causal_weights[1] PASSED [ 42%]
+coding/01-mha-causal-mask/test_mha.py::test_sequence_lengths_match_sdpa_and_causal_weights[7] PASSED [ 44%]
+coding/01-mha-causal-mask/test_mha.py::test_sequence_lengths_match_sdpa_and_causal_weights[16] PASSED [ 46%]
+coding/01-mha-causal-mask/test_mha.py::test_sequence_lengths_match_sdpa_and_causal_weights[33] PASSED [ 48%]
 coding/01-mha-causal-mask/test_mha.py::test_pure_function_cross_attention_tq_ne_tk PASSED [ 50%]
-coding/01-mha-causal-mask/test_mha.py::test_dropout_training_vs_eval PASSED [ 52%]
-coding/01-mha-causal-mask/test_mha.py::test_broadcastable_attention_mask_shapes_match_sdpa PASSED [ 54%]
-coding/01-mha-causal-mask/test_mha.py::test_2d_batch_key_padding_mask_keeps_priority PASSED [ 56%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[0-2-0.0] PASSED [ 58%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[-8-2-0.0] PASSED [ 60%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16-0-0.0] PASSED [ 62%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16--2-0.0] PASSED [ 64%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[10-3-0.0] PASSED [ 66%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16-4--0.1] PASSED [ 68%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16-4-1.0] PASSED [ 70%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16-4-1.5] PASSED [ 72%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_forward_input_shape[x_shape0] PASSED [ 74%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_forward_input_shape[x_shape1] PASSED [ 76%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_forward_input_shape[x_shape2] PASSED [ 78%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_attention_mask_shape_and_dtype PASSED [ 80%]
-coding/01-mha-causal-mask/test_mha.py::test_invalid_pure_function_inputs PASSED [ 82%]
-coding/01-mha-causal-mask/test_mha.py::test_nan_inputs_are_not_silently_masked PASSED [ 84%]
-coding/01-mha-causal-mask/test_mha.py::test_v_nan_is_not_swallowed_by_softmax PASSED [ 86%]
-coding/01-mha-causal-mask/test_mha.py::test_low_precision_large_scores_and_fully_masked_do_not_overflow[fp16] PASSED [ 88%]
-coding/01-mha-causal-mask/test_mha.py::test_low_precision_large_scores_and_fully_masked_do_not_overflow[bf16] PASSED [ 90%]
-coding/01-mha-causal-mask/test_mha.py::test_low_precision_keeps_float32_additive_mask_precision[fp16] PASSED [ 92%]
-coding/01-mha-causal-mask/test_mha.py::test_low_precision_keeps_float32_additive_mask_precision[bf16] PASSED [ 94%]
-coding/01-mha-causal-mask/test_mha.py::test_autocast_keeps_large_score_and_fully_masked_work_precision[fp32] PASSED [ 96%]
-coding/01-mha-causal-mask/test_mha.py::test_autocast_keeps_large_score_and_fully_masked_work_precision[fp16] PASSED [ 98%]
-coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_autocast_keeps_fp32_work_precision PASSED [100%]
+coding/01-mha-causal-mask/test_mha.py::test_dropout_training_vs_eval PASSED [ 51%]
+coding/01-mha-causal-mask/test_mha.py::test_broadcastable_attention_mask_shapes_match_sdpa PASSED [ 53%]
+coding/01-mha-causal-mask/test_mha.py::test_2d_batch_key_padding_mask_keeps_priority PASSED [ 55%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[0-2-0.0] PASSED [ 57%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[-8-2-0.0] PASSED [ 59%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16-0-0.0] PASSED [ 61%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16--2-0.0] PASSED [ 63%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[10-3-0.0] PASSED [ 65%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16-4--0.1] PASSED [ 67%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16-4-1.0] PASSED [ 69%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_multihead_attention_hyperparameters[16-4-1.5] PASSED [ 71%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_forward_input_shape[x_shape0] PASSED [ 73%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_forward_input_shape[x_shape1] PASSED [ 75%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_forward_input_shape[x_shape2] PASSED [ 76%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_attention_mask_shape_and_dtype PASSED [ 78%]
+coding/01-mha-causal-mask/test_mha.py::test_invalid_pure_function_inputs PASSED [ 80%]
+coding/01-mha-causal-mask/test_mha.py::test_nan_inputs_are_not_silently_masked PASSED [ 82%]
+coding/01-mha-causal-mask/test_mha.py::test_v_nan_is_not_swallowed_by_softmax PASSED [ 84%]
+coding/01-mha-causal-mask/test_mha.py::test_low_precision_large_scores_and_fully_masked_do_not_overflow[fp16] PASSED [ 86%]
+coding/01-mha-causal-mask/test_mha.py::test_low_precision_large_scores_and_fully_masked_do_not_overflow[bf16] PASSED [ 88%]
+coding/01-mha-causal-mask/test_mha.py::test_low_precision_keeps_float32_additive_mask_precision[fp16] PASSED [ 90%]
+coding/01-mha-causal-mask/test_mha.py::test_low_precision_keeps_float32_additive_mask_precision[bf16] PASSED [ 92%]
+coding/01-mha-causal-mask/test_mha.py::test_autocast_keeps_large_score_and_fully_masked_work_precision[fp32] PASSED [ 94%]
+coding/01-mha-causal-mask/test_mha.py::test_autocast_keeps_large_score_and_fully_masked_work_precision[fp16] PASSED [ 96%]
+coding/01-mha-causal-mask/test_mha.py::test_multihead_attention_autocast_keeps_fp32_work_precision PASSED [ 98%]
+coding/01-mha-causal-mask/test_mha.py::test_autocast_keeps_av_matmul_fp32_precision PASSED [100%]
 
-============================== 51 passed in 0.80s ==============================
+============================== 52 passed in 0.95s ==============================
 ```
 
-这 51 个用例覆盖了：输出 shape、`bias=True/False` 下四个投影权重的非零有限梯度（`k_proj.bias` 只要求有限且近零，因为共享 key bias 给同一行加常数、softmax 后数学梯度为零）、纯函数与 `MultiHeadAttention`（含 `out_proj`）在 fp32 下对 PyTorch SDPA 的 `is_causal=True/False`、bool padding mask、padding+causal 组合与可广播 bool mask 逐元素对齐（`atol=1e-5, rtol=0`）；模块与可广播用例中的 float 加性 mask 只与手写 bool 路径对拍（`atol=1e-6`，不直接对 SDPA），半精度纯函数回归对 SDPA 的容差为 fp16 `1e-3` / bf16 `1e-2`（加性偏置）以及两者均 `1e-3`（大分数/全屏蔽）；覆盖 `[T_k]` / `[T_q, T_k]` / `[H, T_q, T_k]` / `[B, 1, T_q, T_k]` / `[B, H, T_q, T_k]` 等可广播 mask 及 `[B, T_k]` padding 优先语义、扰动未来 token 时前缀输出严格 `torch.equal` 的因果隔离、bool 与 float 全 masked 行的前向/反向有限性与严格零输出、`T=1/7/16/33` 与 $T_q \ne T_k$、dropout 训练/推理差异、Q/K NaN 与 V NaN 的不同传播路径、fp16/bf16 下 $d_k=64$ 大分数 causal 与全 $-\infty$ 浮点 mask 不溢出且梯度有限、fp32 加性 mask 偏置精度保持、外层 `torch.autocast("cpu", dtype=torch.float16)` 下大分数 causal / 全屏蔽 / FP32 参数 MHA 的精度与梯度回归（含非零上游梯度），以及所有 `ValueError` 校验。
+这 52 个用例覆盖了：输出 shape、`bias=True/False` 下四个投影权重的非零有限梯度（`k_proj.bias` 只要求有限且近零，因为共享 key bias 给同一行加常数、softmax 后数学梯度为零）、纯函数与 `MultiHeadAttention`（含 `out_proj`）在 fp32 下对 PyTorch SDPA 的逐元素对齐（`atol=1e-5, rtol=0`）——causal 与普通 bool padding mask 在纯函数、模块两条路径均直接对拍，padding+causal 组合的直接对拍在模块测试，通用可广播 bool mask 的直接对拍在纯函数测试；模块与可广播用例中的 float 加性 mask 只与手写 bool 路径对拍（`atol=1e-6`，不直接对 SDPA），半精度纯函数回归对 SDPA 的容差为 fp16 `1e-3` / bf16 `1e-2`（加性偏置）以及两者均 `1e-3`（大分数/全屏蔽）；覆盖 `[T_k]` / `[T_q, T_k]` / `[H, T_q, T_k]` / `[B, 1, T_q, T_k]` / `[B, H, T_q, T_k]` 等可广播 mask 及 `[B, T_k]` padding 优先语义、扰动未来 token 时前缀输出严格 `torch.equal` 的因果隔离、bool 与 float 全 masked 行的前向/反向有限性与严格零输出、`T=1/7/16/33` 与 $T_q \ne T_k$、dropout 训练/推理差异、Q/K NaN 与 V NaN 的不同传播路径、fp16/bf16 下 $d_k=64$ 大分数 causal 与全 $-\infty$ 浮点 mask 不溢出且梯度有限、fp32 加性 mask 偏置精度保持、外层 `torch.autocast("cpu", dtype=torch.float16)` 下大分数 causal / 全屏蔽 / FP32 参数 MHA 的精度与梯度回归（含非零上游梯度）与单 key FP32 `V=1.0001` 的 `AV` 精度回归，以及所有 `ValueError` 校验。
 
 ### 5.2 CPU 基准实跑：`--seq-lens 64,128`
 
@@ -412,9 +413,9 @@ python coding/01-mha-causal-mask/benchmark_gpu.py --seq-lens 64,128
 | 128 | PyTorch SDPA | 0.636 | N/A (CPU) |
 ```
 
-整条命令从解释器启动到退出本次实测 0.72 秒，满足 CPU 上 2 秒内退出的要求（表内延迟为一次真实执行结果，随机器负载略有浮动）。这里两条路径复用完全相同的 `q_proj/k_proj/v_proj/out_proj` 权重与输出投影，只把注意力内核从手写 Eager 换成 `F.scaled_dot_product_attention(..., is_causal=True)`，因此适合观察注意力实现本身的差异。需要注意，本机 CPU 上 SDPA 并不是“走数学内核”：同一台机器用 `torch.profiler` 跑 CPU SDPA（$T=64/128$）记录到的是 `aten::_scaled_dot_product_flash_attention_for_cpu`（PyTorch 的 CPU 融合内核，不是 CUDA FlashAttention 的 HBM/SRAM 分块路径）以及 `aten::scaled_dot_product_attention`。不同内核的差异来自浮点舍入与累加顺序，这组 CPU 数字不代表 A800 上的 FlashAttention 加速比。
+整条命令从解释器启动到退出本次实测 0.72 秒，满足 CPU 上 2 秒内退出的要求（表内延迟为一次真实执行结果，随机器负载略有浮动）。这里两条路径共享完全相同的 `q_proj/k_proj/v_proj/out_proj` 权重与投影，测的是包含投影和输出投影的端到端前向，而非同输出契约的纯注意力内核对比：Eager 路径仍构造并返回 `attn_weights`（随后由基准包装器丢弃），而 SDPA 路径只返回 `context`。因此这组数字适合观察两条实现端到端前向的差异，不应解读为只替换注意力内核的等输出微基准。需要注意，本机 CPU 上 SDPA 并不是“走数学内核”：同一台机器用 `torch.profiler` 跑 CPU SDPA（$T=64/128$）记录到的是 `aten::_scaled_dot_product_flash_attention_for_cpu`（PyTorch 的 CPU 融合内核，不是 CUDA FlashAttention 的 HBM/SRAM 分块路径）以及 `aten::scaled_dot_product_attention`。不同内核的差异来自浮点舍入与累加顺序，这组 CPU 数字不代表 A800 上的 FlashAttention 加速比。
 
-脚本在 CUDA 模式下会用 `torch.cuda.synchronize()`、`torch.cuda.reset_peak_memory_stats()`、`torch.cuda.max_memory_allocated()` 测量前向延迟与相对基线的激活峰值显存，显存列单位为 MiB（按 $1024^2$ 字节换算）。`torch.backends.cuda.flash_sdp_enabled()` 只是控制调度是否允许 Flash 的开关，不能证明某次 SDPA 实际选中了 Flash 内核；默认自动模式下脚本仅打印该开关，传入 `--flash-only` 时改用 `torch.nn.attention.sdpa_kernel(SDPBackend.FLASH_ATTENTION)` 强制 SDPA 只能选择 FlashAttention（该后端配置只在 SDPA 的预热与计时外设置一次，Eager 仍在原始后端环境下测量，配置成本不计入 SDPA 前向延迟），无法使用时会直接报错，不会静默回退到 math 或 memory-efficient 内核。`--dtype auto` 在 CUDA 上默认选择 bf16（不支持时回退 fp16），也可用 `fp32/fp16/bf16` 显式覆盖。
+脚本在 CUDA 模式下会用 `torch.cuda.synchronize()`、`torch.cuda.reset_peak_memory_stats()`、`torch.cuda.max_memory_allocated()` 测量前向延迟与相对基线的激活峰值显存，显存列单位为 MiB（按 $1024^2$ 字节换算）。`torch.backends.cuda.flash_sdp_enabled()` 只是控制调度是否允许 Flash 的开关，不能证明某次 SDPA 实际选中了 Flash 内核；默认自动模式下脚本仅打印该开关，传入 `--flash-only` 时改用 `torch.nn.attention.sdpa_kernel(SDPBackend.FLASH_ATTENTION)` 强制 SDPA 只能选择 FlashAttention（该后端配置只在 SDPA 的预热与计时外设置一次，Eager 仍在原始后端环境下测量，配置成本不计入 SDPA 前向延迟），无法使用时会直接报错，不会静默回退到其它后端（如 math、memory-efficient、cuDNN attention 等）。`--dtype auto` 在 CUDA 上默认选择 bf16（不支持时回退 fp16），也可用 `fp32/fp16/bf16` 显式覆盖。
 
 ### 5.3 A800 数据占位（待实跑）
 
@@ -424,7 +425,7 @@ python coding/01-mha-causal-mask/benchmark_gpu.py --seq-lens 64,128
 python coding/01-mha-causal-mask/benchmark_gpu.py --seq-lens 512,1024,2048,4096 --flash-only
 ```
 
-加 `--flash-only` 是为了让 SDPA 的三条后端路径里只能选 `SDPBackend.FLASH_ATTENTION`：如果当前 PyTorch/GPU 组合无法使用 FlashAttention，命令会直接报错而不是悄悄回退到 math 或 memory-efficient 内核，从而确认回填的 SDPA 数据确实来自 FlashAttention（脚本输出中的 `SDPA selection` 行也会标注 `forced FlashAttention ... no fallback`）。脚本把 `sdpa_kernel` 配置放在每个序列长度的 SDPA 预热 + 计时区块之外一次性生效，Eager 保持原后端环境，因此 SDPA 延迟只统计前向本身，不含后端配置成本。默认自动模式只打印 `flash_sdp_enabled()` 开关，不能单独证明实际选中的内核，因此 A800 回填数据应以 `--flash-only` 的输出为准。
+加 `--flash-only` 是为了让 SDPA 在所有候选后端中仅允许 `SDPBackend.FLASH_ATTENTION`（`sdpa_kernel` 同时禁用 math、memory-efficient、cuDNN attention 等其它后端）：如果当前 PyTorch/GPU 组合无法使用 FlashAttention，命令会直接报错且不会回退到其它后端，从而确认回填的 SDPA 数据确实来自 FlashAttention（脚本输出中的 `SDPA selection` 行也会标注 `forced FlashAttention ... no fallback`）。脚本把 `sdpa_kernel` 配置放在每个序列长度的 SDPA 预热 + 计时区块之外一次性生效，Eager 保持原后端环境，因此 SDPA 延迟只统计前向本身，不含后端配置成本。默认自动模式只打印 `flash_sdp_enabled()` 开关，不能单独证明实际选中的内核，因此 A800 回填数据应以 `--flash-only` 的输出为准。
 
 | Seq Len | Eager MHA Latency (ms) | Eager Peak Mem (MiB) | PyTorch SDPA Latency (ms) | SDPA Peak Mem (MiB) |
 |---:|---:|---:|---:|---:|
