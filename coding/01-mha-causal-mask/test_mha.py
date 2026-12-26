@@ -742,3 +742,112 @@ def test_low_precision_keeps_float32_additive_mask_precision(dtype):
     assert weights[0, 0, 0, 1].float().item() == pytest.approx(expected_prob, abs=tolerance)
     expected_sdpa = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)
     torch.testing.assert_close(context, expected_sdpa, atol=tolerance, rtol=0.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16], ids=["fp32", "fp16"])
+def test_autocast_keeps_large_score_and_fully_masked_work_precision(dtype):
+    torch.manual_seed(22)
+    batch_size, num_heads, seq_len, d_k = 1, 1, 2, 64
+    with torch.autocast("cpu", dtype=torch.float16):
+        q = torch.full(
+            (batch_size, num_heads, seq_len, d_k), 32.0, dtype=dtype, requires_grad=True
+        )
+        k = torch.full(
+            (batch_size, num_heads, seq_len, d_k), 32.0, dtype=dtype, requires_grad=True
+        )
+        v = torch.ones(
+            (batch_size, num_heads, seq_len, d_k), dtype=dtype, requires_grad=True
+        )
+
+        context, weights = scaled_dot_product_attention_manual(q, k, v, is_causal=True)
+        assert context.dtype == dtype
+        assert weights.dtype == dtype
+        assert torch.isfinite(context).all()
+        assert torch.isfinite(weights).all()
+        torch.testing.assert_close(
+            context.float(),
+            torch.ones_like(context, dtype=torch.float32),
+            atol=1e-3,
+            rtol=0.0,
+        )
+
+        upstream_weights = torch.tensor([[[[1.0, -1.0], [1.0, -1.0]]]], dtype=torch.float32)
+        loss = (context.float() * 1.5).sum() + (weights.float() * upstream_weights).sum()
+        loss.backward()
+        for tensor in (q, k, v):
+            assert tensor.grad is not None
+            assert torch.isfinite(tensor.grad).all()
+        assert k.grad.float().abs().sum().item() > 0.0
+        assert v.grad.float().abs().sum().item() > 0.0
+
+        all_masked = torch.full(
+            (batch_size, num_heads, 1, seq_len), float("-inf"), dtype=torch.float32
+        )
+        q2 = q.detach().clone().requires_grad_(True)
+        k2 = k.detach().clone().requires_grad_(True)
+        v2 = v.detach().clone().requires_grad_(True)
+        context_masked, weights_masked = scaled_dot_product_attention_manual(
+            q2, k2, v2, attention_mask=all_masked
+        )
+        assert context_masked.dtype == dtype
+        assert weights_masked.dtype == dtype
+        assert torch.isfinite(context_masked).all()
+        assert torch.isfinite(weights_masked).all()
+        assert torch.equal(context_masked, torch.zeros_like(context_masked))
+        assert torch.equal(weights_masked, torch.zeros_like(weights_masked))
+
+        upstream_context = torch.linspace(
+            0.5, 1.5, context_masked.numel(), dtype=torch.float32
+        ).reshape_as(context_masked)
+        (context_masked.float() * upstream_context).sum().backward()
+        for tensor in (q2, k2, v2):
+            assert tensor.grad is not None
+            assert torch.isfinite(tensor.grad).all()
+            assert torch.equal(tensor.grad, torch.zeros_like(tensor.grad))
+
+
+def test_multihead_attention_autocast_keeps_fp32_work_precision():
+    d_model, num_heads, seq_len = 64, 1, 2
+    model = MultiHeadAttention(
+        d_model=d_model, num_heads=num_heads, dropout=0.0, bias=False
+    ).eval()
+    with torch.no_grad():
+        model.q_proj.weight.copy_(torch.eye(d_model) * 32.0)
+        model.k_proj.weight.copy_(torch.eye(d_model) * 32.0)
+        model.v_proj.weight.copy_(torch.eye(d_model))
+        model.out_proj.weight.copy_(torch.eye(d_model))
+    all_masked = torch.full((1, 1, 1, seq_len), float("-inf"), dtype=torch.float32)
+
+    with torch.autocast("cpu", dtype=torch.float16):
+        x = torch.ones(1, seq_len, d_model, requires_grad=True)
+        output, weights = model(x, is_causal=True)
+        assert torch.isfinite(output).all()
+        assert torch.isfinite(weights).all()
+        torch.testing.assert_close(
+            output.float(),
+            torch.ones_like(output, dtype=torch.float32),
+            atol=1e-2,
+            rtol=0.0,
+        )
+        output.sum().backward()
+        assert x.grad is not None
+        assert torch.isfinite(x.grad).all()
+        for parameter in model.parameters():
+            assert parameter.grad is not None
+            assert torch.isfinite(parameter.grad).all()
+
+        model.zero_grad(set_to_none=True)
+        x_masked = torch.ones(1, seq_len, d_model, requires_grad=True)
+        output_masked, weights_masked = model(
+            x_masked, attention_mask=all_masked, is_causal=False
+        )
+        assert torch.isfinite(output_masked).all()
+        assert torch.isfinite(weights_masked).all()
+        assert torch.equal(output_masked, torch.zeros_like(output_masked))
+        assert torch.equal(weights_masked, torch.zeros_like(weights_masked))
+        output_masked.sum().backward()
+        assert x_masked.grad is not None
+        assert torch.isfinite(x_masked.grad).all()
+        for parameter in model.parameters():
+            assert parameter.grad is not None
+            assert torch.isfinite(parameter.grad).all()

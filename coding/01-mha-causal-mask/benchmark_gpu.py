@@ -43,21 +43,32 @@ def _eager_forward(model: MultiHeadAttention, x: torch.Tensor) -> torch.Tensor:
     return output
 
 
-def _sdpa_forward(
-    model: MultiHeadAttention, x: torch.Tensor, flash_only: bool = False
-) -> torch.Tensor:
+def _sdpa_forward(model: MultiHeadAttention, x: torch.Tensor) -> torch.Tensor:
     batch_size, seq_len, d_model = x.shape
     num_heads, head_dim = model.num_heads, model.head_dim
     q = model.q_proj(x).view(batch_size, seq_len, num_heads, head_dim).transpose(1, 2)
     k = model.k_proj(x).view(batch_size, seq_len, num_heads, head_dim).transpose(1, 2)
     v = model.v_proj(x).view(batch_size, seq_len, num_heads, head_dim).transpose(1, 2)
-    if flash_only:
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-    else:
-        context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
     context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)
     return model.out_proj(context)
+
+
+def _measure_sdpa(
+    model: MultiHeadAttention,
+    x: torch.Tensor,
+    device: torch.device,
+    warmup: int,
+    iters: int,
+    flash_only: bool,
+) -> tuple[float, float | None]:
+    if not flash_only:
+        return _measure(lambda: _sdpa_forward(model, x), device, warmup, iters)
+    # Configure the SDPA backend once around the whole SDPA warmup + timed block so the
+    # per-forward sdpa_kernel enter/restore cost is not charged to SDPA latency.
+    # Eager is measured separately and keeps the ambient backend environment.
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        return _measure(lambda: _sdpa_forward(model, x), device, warmup, iters)
 
 
 def _measure(
@@ -181,11 +192,8 @@ def main() -> None:
             eager_ms, eager_peak = _measure(
                 lambda: _eager_forward(model, x), device, args.warmup, args.iters
             )
-            sdpa_ms, sdpa_peak = _measure(
-                lambda: _sdpa_forward(model, x, flash_only=args.flash_only),
-                device,
-                args.warmup,
-                args.iters,
+            sdpa_ms, sdpa_peak = _measure_sdpa(
+                model, x, device, args.warmup, args.iters, args.flash_only
             )
             eager_mem = "N/A (CPU)" if eager_peak is None else f"{eager_peak:.2f}"
             sdpa_mem = "N/A (CPU)" if sdpa_peak is None else f"{sdpa_peak:.2f}"

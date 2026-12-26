@@ -91,37 +91,43 @@ def scaled_dot_product_attention_manual(
     # and premature precision loss; cast outputs back to the input dtype on return.
     out_dtype = q.dtype
     compute_dtype = torch.promote_types(out_dtype, torch.float32)
-    q_compute = q.to(compute_dtype)
-    k_compute = k.to(compute_dtype)
-    v_compute = v.to(compute_dtype)
 
-    # Scale by sqrt(d_k), not d_model, to keep logit variance O(1) as d_k grows.
-    scores = (q_compute @ k_compute.transpose(-2, -1)) / math.sqrt(d_k)  # [B, H, T_q, T_k]
+    # Outer autocast would downcast even explicit fp32 matmuls back to half; disable it
+    # across scores, softmax, and AV so the declared compute_dtype is honored end to end.
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        q_compute = q.to(compute_dtype)
+        k_compute = k.to(compute_dtype)
+        v_compute = v.to(compute_dtype)
 
-    if is_causal:
-        allowed = torch.ones((q_len, k_len), device=q.device, dtype=torch.bool).tril(diagonal=0)
-        scores = scores.masked_fill(~allowed, float("-inf"))
+        # Scale by sqrt(d_k), not d_model, to keep logit variance O(1) as d_k grows.
+        scores = (q_compute @ k_compute.transpose(-2, -1)) / math.sqrt(d_k)  # [B, H, T_q, T_k]
 
-    if attention_mask is not None:
-        mask = _validate_attention_mask(
-            attention_mask, batch_size, num_heads, q_len, k_len, q.device
-        )
-        if mask.dtype == torch.bool:
-            scores = scores.masked_fill(~mask, float("-inf"))
-        else:
-            scores = scores + mask.to(compute_dtype)
+        if is_causal:
+            allowed = torch.ones((q_len, k_len), device=q.device, dtype=torch.bool).tril(diagonal=0)
+            scores = scores.masked_fill(~allowed, float("-inf"))
 
-    # Replace only rows that are entirely -inf; unmasked NaN scores stay visible.
-    all_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)  # [B, H, T_q, 1]
-    scores = torch.where(all_masked, torch.zeros_like(scores), scores)
-    attn_weights = torch.softmax(scores, dim=-1)  # compute_dtype, fp32 for half inputs
-    attn_weights = attn_weights.masked_fill(all_masked, 0.0)  # [B, H, T_q, T_k]
+        if attention_mask is not None:
+            mask = _validate_attention_mask(
+                attention_mask, batch_size, num_heads, q_len, k_len, q.device
+            )
+            if mask.dtype == torch.bool:
+                scores = scores.masked_fill(~mask, float("-inf"))
+            else:
+                scores = scores + mask.to(compute_dtype)
 
-    if dropout_p > 0.0 and training:
-        attn_weights = F.dropout(attn_weights, p=dropout_p, training=True)
+        # Replace only rows that are entirely -inf; unmasked NaN scores stay visible.
+        all_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)  # [B, H, T_q, 1]
+        scores = torch.where(all_masked, torch.zeros_like(scores), scores)
+        attn_weights = torch.softmax(scores, dim=-1)  # compute_dtype, fp32 for half inputs
+        attn_weights = attn_weights.masked_fill(all_masked, 0.0)  # [B, H, T_q, T_k]
 
-    context = (attn_weights @ v_compute).to(out_dtype)  # [B, H, T_q, d_k]
-    return context, attn_weights.to(out_dtype)
+        if dropout_p > 0.0 and training:
+            attn_weights = F.dropout(attn_weights, p=dropout_p, training=True)
+
+        context = (attn_weights @ v_compute).to(out_dtype)  # [B, H, T_q, d_k]
+        attn_weights = attn_weights.to(out_dtype)
+
+    return context, attn_weights
 
 
 class MultiHeadAttention(nn.Module):
