@@ -106,7 +106,12 @@ def test_backward_gradients_complete(bias):
         if bias:
             assert layer.bias.grad is not None
             assert torch.isfinite(layer.bias.grad).all()
-            assert layer.bias.grad.abs().sum().item() > 0.0
+            if name == "k_proj":
+                # A shared key bias adds a row-wise constant to every logit, which softmax
+                # cancels exactly; only tiny floating-point rounding noise remains.
+                assert layer.bias.grad.abs().max().item() < 1e-6
+            else:
+                assert layer.bias.grad.abs().sum().item() > 0.0
         else:
             assert layer.bias is None
 
@@ -462,34 +467,99 @@ def test_dropout_training_vs_eval():
     assert torch.equal(det_weights_1, det_weights_2)
 
 
-def test_supported_attention_mask_shapes_are_equivalent():
+def test_broadcastable_attention_mask_shapes_match_sdpa():
     torch.manual_seed(16)
-    batch_size, num_heads, seq_len, d_k = 2, 3, 4, 8
+    batch_size, num_heads, q_len, k_len, d_k = 2, 3, 4, 5, 8
+    q = torch.randn(batch_size, num_heads, q_len, d_k)
+    k = torch.randn(batch_size, num_heads, k_len, d_k)
+    v = torch.randn(batch_size, num_heads, k_len, d_k)
+
+    mask_k = torch.tensor([True, False, True, True, False])
+    mask_qk = torch.tensor(
+        [
+            [True, True, False, True, False],
+            [True, False, True, True, True],
+            [False, True, True, False, True],
+            [True, True, True, False, False],
+        ]
+    )
+    mask_hqk = mask_qk.unsqueeze(0).expand(num_heads, q_len, k_len).clone()
+    mask_hqk[1, :, 0] = False
+    mask_bk = torch.tensor(
+        [
+            [True, True, False, True, True],
+            [True, False, True, True, False],
+        ]
+    )
+    mask_1k = torch.tensor([[True, False, True, True, True]])
+    masks = [
+        (mask_k, mask_k[None, None, None, :]),
+        (mask_qk, mask_qk[None, None, :, :]),
+        (mask_hqk, mask_hqk[None, :, :, :]),
+        (mask_bk, mask_bk[:, None, None, :]),
+        (mask_1k, mask_1k[None, None, :, :]),
+        (mask_qk[None, None, :, :], mask_qk[None, None, :, :]),
+        (mask_bk[:, None, None, :], mask_bk[:, None, None, :]),
+        (
+            mask_bk[:, None, None, :].expand(batch_size, 1, q_len, k_len),
+            mask_bk[:, None, None, :].expand(batch_size, 1, q_len, k_len),
+        ),
+        (
+            mask_bk[:, None, None, :].expand(batch_size, num_heads, q_len, k_len),
+            mask_bk[:, None, None, :].expand(batch_size, num_heads, q_len, k_len),
+        ),
+    ]
+
+    for mask, expanded_mask in masks:
+        context, weights = scaled_dot_product_attention_manual(
+            q, k, v, attention_mask=mask, is_causal=False
+        )
+        expected = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=expanded_mask, is_causal=False
+        )
+        torch.testing.assert_close(context, expected, atol=1e-5, rtol=0.0)
+        torch.testing.assert_close(
+            weights.sum(dim=-1),
+            torch.ones(batch_size, num_heads, q_len),
+            atol=1e-6,
+            rtol=0.0,
+        )
+
+    float_mask = torch.where(
+        mask_qk,
+        torch.zeros_like(mask_qk, dtype=torch.float32),
+        torch.full_like(mask_qk, float("-inf"), dtype=torch.float32),
+    )
+    float_context, float_weights = scaled_dot_product_attention_manual(
+        q, k, v, attention_mask=float_mask, is_causal=False
+    )
+    bool_context, bool_weights = scaled_dot_product_attention_manual(
+        q, k, v, attention_mask=mask_qk, is_causal=False
+    )
+    torch.testing.assert_close(float_context, bool_context, atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(float_weights, bool_weights, atol=1e-6, rtol=0.0)
+
+
+def test_2d_batch_key_padding_mask_keeps_priority():
+    torch.manual_seed(19)
+    batch_size, num_heads, seq_len, d_k = 3, 3, 3, 4
     q = torch.randn(batch_size, num_heads, seq_len, d_k)
     k = torch.randn(batch_size, num_heads, seq_len, d_k)
     v = torch.randn(batch_size, num_heads, seq_len, d_k)
     key_mask = torch.tensor(
-        [
-            [True, True, True, False],
-            [True, True, False, False],
-        ]
+        [[True, True, False], [True, False, False], [False, True, True]]
     )
-    masks = [
-        key_mask,
-        key_mask[:, None, None, :],
-        key_mask[:, None, None, :].expand(batch_size, 1, seq_len, seq_len),
-        key_mask[:, None, None, :].expand(batch_size, num_heads, seq_len, seq_len),
-    ]
 
-    base_context, base_weights = scaled_dot_product_attention_manual(
-        q, k, v, attention_mask=masks[0], is_causal=True
+    context, weights = scaled_dot_product_attention_manual(
+        q, k, v, attention_mask=key_mask, is_causal=False
     )
-    for mask in masks[1:]:
-        context, weights = scaled_dot_product_attention_manual(
-            q, k, v, attention_mask=mask, is_causal=True
-        )
-        torch.testing.assert_close(context, base_context, atol=1e-6, rtol=0.0)
-        torch.testing.assert_close(weights, base_weights, atol=1e-6, rtol=0.0)
+    expected_context, expected_weights = scaled_dot_product_attention_manual(
+        q, k, v, attention_mask=key_mask[:, None, None, :], is_causal=False
+    )
+    torch.testing.assert_close(context, expected_context, atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(weights, expected_weights, atol=1e-6, rtol=0.0)
+    masked = ~key_mask[:, None, None, :].expand(batch_size, num_heads, seq_len, seq_len)
+    assert torch.equal(weights[masked], torch.zeros_like(weights[masked]))
 
 
 @pytest.mark.parametrize(
@@ -532,9 +602,10 @@ def test_invalid_attention_mask_shape_and_dtype():
     k = torch.randn(batch_size, num_heads, k_len, d_k)
     v = torch.randn(batch_size, num_heads, k_len, d_k)
     bad_masks = [
+        torch.ones(k_len + 1, dtype=torch.bool),
         torch.ones(batch_size, k_len + 1, dtype=torch.bool),
         torch.ones(batch_size + 1, k_len, dtype=torch.bool),
-        torch.ones(q_len, k_len, dtype=torch.bool),
+        torch.ones(num_heads + 1, q_len, k_len, dtype=torch.bool),
         torch.ones(batch_size, 1, q_len + 1, k_len, dtype=torch.bool),
         torch.ones(batch_size, num_heads, q_len, k_len + 1, dtype=torch.bool),
         torch.ones(batch_size, 2, q_len, k_len, dtype=torch.bool),
@@ -577,3 +648,97 @@ def test_nan_inputs_are_not_silently_masked():
     assert torch.isnan(weights[0, 0, 0]).any()
     assert torch.isfinite(context[0, 1]).all()
     assert torch.isfinite(weights[0, 1]).all()
+
+
+def test_v_nan_is_not_swallowed_by_softmax():
+    torch.manual_seed(20)
+    q = torch.randn(1, 1, 3, 4)
+    k = torch.randn(1, 1, 3, 4)
+    v = torch.randn(1, 1, 3, 4)
+    v[0, 0, 0, 0] = float("nan")
+
+    context, weights = scaled_dot_product_attention_manual(q, k, v, is_causal=True)
+    assert torch.isfinite(weights).all()
+    assert torch.isnan(context[0, 0, :, 0]).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_low_precision_large_scores_and_fully_masked_do_not_overflow(dtype):
+    torch.manual_seed(21)
+    batch_size, num_heads, seq_len, d_k = 1, 1, 2, 64
+    q = torch.full(
+        (batch_size, num_heads, seq_len, d_k), 32.0, dtype=dtype, requires_grad=True
+    )
+    k = torch.full(
+        (batch_size, num_heads, seq_len, d_k), 32.0, dtype=dtype, requires_grad=True
+    )
+    v = torch.ones(
+        (batch_size, num_heads, seq_len, d_k), dtype=dtype, requires_grad=True
+    )
+
+    context, weights = scaled_dot_product_attention_manual(q, k, v, is_causal=True)
+    assert context.dtype == dtype
+    assert weights.dtype == dtype
+    assert torch.isfinite(context).all()
+    assert torch.isfinite(weights).all()
+    expected_causal = F.scaled_dot_product_attention(
+        q.detach(), k.detach(), v.detach(), is_causal=True
+    )
+    assert torch.isfinite(expected_causal).all()
+    torch.testing.assert_close(context, expected_causal, atol=1e-3, rtol=0.0)
+    torch.testing.assert_close(
+        context.float(), torch.ones_like(context, dtype=torch.float32), atol=1e-3, rtol=0.0
+    )
+
+    (context.square().sum() + weights.square().sum()).backward()
+    for tensor in (q, k, v):
+        assert tensor.grad is not None
+        assert torch.isfinite(tensor.grad).all()
+
+    all_masked = torch.full(
+        (batch_size, num_heads, 1, seq_len), float("-inf"), dtype=torch.float32
+    )
+    q2 = q.detach().clone().requires_grad_(True)
+    k2 = k.detach().clone().requires_grad_(True)
+    v2 = v.detach().clone().requires_grad_(True)
+    context_masked, weights_masked = scaled_dot_product_attention_manual(
+        q2, k2, v2, attention_mask=all_masked
+    )
+    assert context_masked.dtype == dtype
+    assert weights_masked.dtype == dtype
+    assert torch.isfinite(context_masked).all()
+    assert torch.isfinite(weights_masked).all()
+    assert torch.equal(context_masked, torch.zeros_like(context_masked))
+    assert torch.equal(weights_masked, torch.zeros_like(weights_masked))
+    expected_masked = F.scaled_dot_product_attention(
+        q2.detach(), k2.detach(), v2.detach(), attn_mask=all_masked
+    )
+    assert torch.isfinite(expected_masked).all()
+    torch.testing.assert_close(context_masked, expected_masked, atol=1e-3, rtol=0.0)
+
+    (context_masked.square().sum() + weights_masked.square().sum()).backward()
+    for tensor in (q2, k2, v2):
+        assert tensor.grad is not None
+        assert torch.isfinite(tensor.grad).all()
+        assert torch.equal(tensor.grad, torch.zeros_like(tensor.grad))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_low_precision_keeps_float32_additive_mask_precision(dtype):
+    q = torch.full((1, 1, 1, 64), 8.0, dtype=dtype)
+    k = torch.full((1, 1, 2, 64), 8.0, dtype=dtype)
+    v = torch.zeros((1, 1, 2, 64), dtype=dtype)
+    v[:, :, 1, :] = 1.0
+    attention_mask = torch.tensor([[[[0.0, 0.2]]]], dtype=torch.float32)
+
+    context, weights = scaled_dot_product_attention_manual(
+        q, k, v, attention_mask=attention_mask
+    )
+    assert context.dtype == dtype
+    assert weights.dtype == dtype
+    expected_prob = 1.0 / (1.0 + math.exp(-0.2))
+    tolerance = 1e-3 if dtype == torch.float16 else 1e-2
+    assert context[0, 0, 0, 0].float().item() == pytest.approx(expected_prob, abs=tolerance)
+    assert weights[0, 0, 0, 1].float().item() == pytest.approx(expected_prob, abs=tolerance)
+    expected_sdpa = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)
+    torch.testing.assert_close(context, expected_sdpa, atol=tolerance, rtol=0.0)

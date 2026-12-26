@@ -20,26 +20,23 @@ def _validate_attention_mask(
         )
     if attention_mask.device != device:
         raise ValueError("attention_mask must be on the same device as q/k/v")
-    if attention_mask.ndim == 2:
-        # [B, T_k] key-padding mask: shared across heads and query positions.
-        if attention_mask.shape[0] not in (batch_size, 1) or attention_mask.shape[1] != k_len:
-            raise ValueError(
-                f"2D attention_mask must have shape [B, {k_len}] or [1, {k_len}], "
-                f"got {tuple(attention_mask.shape)}"
-            )
+    if attention_mask.ndim == 2 and attention_mask.shape == (batch_size, k_len):
+        # Preserve [B, T_k] key-padding semantics before generic broadcasting.
         return attention_mask[:, None, None, :]
-    if attention_mask.ndim == 4:
-        expected = (batch_size, num_heads, q_len, k_len)
-        if any(size not in (1, target) for size, target in zip(attention_mask.shape, expected)):
-            raise ValueError(
-                f"4D attention_mask must be broadcastable to {expected}, "
-                f"got {tuple(attention_mask.shape)}"
-            )
-        return attention_mask
-    raise ValueError(
-        "attention_mask must be a 2D [B, T_k] mask or a 4D mask broadcastable to "
-        f"[B, H, T_q, T_k], got shape {tuple(attention_mask.shape)}"
-    )
+    target_shape = (batch_size, num_heads, q_len, k_len)
+    try:
+        broadcast_shape = torch.broadcast_shapes(attention_mask.shape, target_shape)
+    except RuntimeError as exc:
+        raise ValueError(
+            f"attention_mask shape {tuple(attention_mask.shape)} is not broadcastable "
+            f"to [B, H, T_q, T_k] = {target_shape}"
+        ) from exc
+    if broadcast_shape != target_shape:
+        raise ValueError(
+            f"attention_mask shape {tuple(attention_mask.shape)} broadcasts to "
+            f"{tuple(broadcast_shape)}, expected {target_shape}"
+        )
+    return attention_mask
 
 
 def scaled_dot_product_attention_manual(
@@ -58,7 +55,8 @@ def scaled_dot_product_attention_manual(
         k: [B, H, T_k, d_k]
         v: [B, H, T_k, d_k]
         attention_mask: bool mask (True=keep) or float additive mask (0.0=keep, -inf=mask).
-            Supports [B, T_k] and 4D shapes broadcastable to [B, H, T_q, T_k].
+            [B, T_k] is prioritized as a key-padding mask; any other shape must be
+            broadcastable to [B, H, T_q, T_k].
         is_causal: mask keys j > i (upper triangle, diagonal=1) to -inf.
         dropout_p: dropout probability applied to attention weights.
         training: apply dropout only when True.
@@ -89,8 +87,16 @@ def scaled_dot_product_attention_manual(
     batch_size, num_heads, q_len, d_k = q.shape
     k_len = k.shape[-2]
 
+    # Compute scores and mask arithmetic in fp32 (fp64 stays fp64) to avoid half overflow
+    # and premature precision loss; cast outputs back to the input dtype on return.
+    out_dtype = q.dtype
+    compute_dtype = torch.promote_types(out_dtype, torch.float32)
+    q_compute = q.to(compute_dtype)
+    k_compute = k.to(compute_dtype)
+    v_compute = v.to(compute_dtype)
+
     # Scale by sqrt(d_k), not d_model, to keep logit variance O(1) as d_k grows.
-    scores = (q @ k.transpose(-2, -1)) / math.sqrt(d_k)  # [B, H, T_q, T_k]
+    scores = (q_compute @ k_compute.transpose(-2, -1)) / math.sqrt(d_k)  # [B, H, T_q, T_k]
 
     if is_causal:
         allowed = torch.ones((q_len, k_len), device=q.device, dtype=torch.bool).tril(diagonal=0)
@@ -103,19 +109,19 @@ def scaled_dot_product_attention_manual(
         if mask.dtype == torch.bool:
             scores = scores.masked_fill(~mask, float("-inf"))
         else:
-            scores = scores + mask.to(scores.dtype)
+            scores = scores + mask.to(compute_dtype)
 
-    # Replace only rows that are entirely -inf; genuine NaN inputs remain visible.
+    # Replace only rows that are entirely -inf; unmasked NaN scores stay visible.
     all_masked = torch.isneginf(scores).all(dim=-1, keepdim=True)  # [B, H, T_q, 1]
     scores = torch.where(all_masked, torch.zeros_like(scores), scores)
-    attn_weights = torch.softmax(scores.to(torch.float32), dim=-1)  # float32 avoids half overflow
-    attn_weights = attn_weights.masked_fill(all_masked, 0.0).to(q.dtype)  # [B, H, T_q, T_k]
+    attn_weights = torch.softmax(scores, dim=-1)  # compute_dtype, fp32 for half inputs
+    attn_weights = attn_weights.masked_fill(all_masked, 0.0)  # [B, H, T_q, T_k]
 
     if dropout_p > 0.0 and training:
         attn_weights = F.dropout(attn_weights, p=dropout_p, training=True)
 
-    context = attn_weights @ v  # [B, H, T_q, d_k]
-    return context, attn_weights
+    context = (attn_weights @ v_compute).to(out_dtype)  # [B, H, T_q, d_k]
+    return context, attn_weights.to(out_dtype)
 
 
 class MultiHeadAttention(nn.Module):

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -42,13 +43,19 @@ def _eager_forward(model: MultiHeadAttention, x: torch.Tensor) -> torch.Tensor:
     return output
 
 
-def _sdpa_forward(model: MultiHeadAttention, x: torch.Tensor) -> torch.Tensor:
+def _sdpa_forward(
+    model: MultiHeadAttention, x: torch.Tensor, flash_only: bool = False
+) -> torch.Tensor:
     batch_size, seq_len, d_model = x.shape
     num_heads, head_dim = model.num_heads, model.head_dim
     q = model.q_proj(x).view(batch_size, seq_len, num_heads, head_dim).transpose(1, 2)
     k = model.k_proj(x).view(batch_size, seq_len, num_heads, head_dim).transpose(1, 2)
     v = model.v_proj(x).view(batch_size, seq_len, num_heads, head_dim).transpose(1, 2)
-    context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    if flash_only:
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    else:
+        context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
     context = context.transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)
     return model.out_proj(context)
 
@@ -71,8 +78,8 @@ def _measure(
             forward_fn()
         torch.cuda.synchronize(device)
         elapsed_ms = (time.perf_counter() - start) * 1000.0 / iters
-        peak_mb = (torch.cuda.max_memory_allocated(device) - baseline_bytes) / (1024.0**2)
-        return elapsed_ms, peak_mb
+        peak_mib = (torch.cuda.max_memory_allocated(device) - baseline_bytes) / (1024.0**2)
+        return elapsed_ms, peak_mib
 
     start = time.perf_counter()
     for _ in range(iters):
@@ -101,6 +108,14 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("auto", "fp32", "fp16", "bf16"),
         default="auto",
         help="auto: fp32 on CPU, bf16/fp16 on CUDA.",
+    )
+    parser.add_argument(
+        "--flash-only",
+        action="store_true",
+        help=(
+            "Force PyTorch SDPA to use FlashAttention via SDPBackend.FLASH_ATTENTION; "
+            "fails instead of falling back to math or memory-efficient kernels."
+        ),
     )
     return parser
 
@@ -133,11 +148,15 @@ def main() -> None:
     device_desc = (
         f"cuda ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else "cpu"
     )
-    flash_hint = (
-        str(torch.backends.cuda.flash_sdp_enabled())
-        if device.type == "cuda"
-        else "N/A (CPU)"
-    )
+    if args.flash_only:
+        sdpa_desc = "forced FlashAttention via sdpa_kernel(SDPBackend.FLASH_ATTENTION), no fallback"
+    elif device.type == "cuda":
+        sdpa_desc = (
+            f"auto (flash_sdp_enabled()={torch.backends.cuda.flash_sdp_enabled()} is only a "
+            "dispatch switch, not proof of the selected kernel)"
+        )
+    else:
+        sdpa_desc = "auto (CPU default dispatch)"
 
     print("## Environment")
     print()
@@ -151,9 +170,9 @@ def main() -> None:
         f"head_dim: {args.d_model // args.num_heads}"
     )
     print(f"- Warmup: {args.warmup}, Iters: {args.iters}")
-    print(f"- flash_sdp_enabled(): {flash_hint}")
+    print(f"- SDPA selection: {sdpa_desc}")
     print()
-    print("| Seq Len | Implementation | Latency (ms) | Peak Mem (MB) |")
+    print("| Seq Len | Implementation | Latency (ms) | Peak Mem (MiB) |")
     print("|---:|---|---:|---:|")
 
     with torch.no_grad():
@@ -163,7 +182,10 @@ def main() -> None:
                 lambda: _eager_forward(model, x), device, args.warmup, args.iters
             )
             sdpa_ms, sdpa_peak = _measure(
-                lambda: _sdpa_forward(model, x), device, args.warmup, args.iters
+                lambda: _sdpa_forward(model, x, flash_only=args.flash_only),
+                device,
+                args.warmup,
+                args.iters,
             )
             eager_mem = "N/A (CPU)" if eager_peak is None else f"{eager_peak:.2f}"
             sdpa_mem = "N/A (CPU)" if sdpa_peak is None else f"{sdpa_peak:.2f}"
