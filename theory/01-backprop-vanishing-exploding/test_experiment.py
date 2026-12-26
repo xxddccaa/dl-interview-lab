@@ -47,6 +47,7 @@ def test_fixed_seed_reproducibility() -> None:
     first = experiment.run_gradient_experiment("mlp_sigmoid", seed=123)
     second = experiment.run_gradient_experiment("mlp_sigmoid", seed=123)
 
+    assert first.data_seed == experiment.derive_data_seed(123)
     assert first.stats.layer_norms == second.stats.layer_norms
     assert first.stats.total_norm == second.stats.total_norm
     assert first.loss == second.loss
@@ -65,6 +66,51 @@ def test_fixed_seed_reproducibility() -> None:
         not torch.equal(param_a, param_c)
         for param_a, param_c in zip(model_a.parameters(), model_c.parameters())
     )
+
+
+def test_inputs_and_weight_init_use_separate_random_streams(
+    sigmoid_result: experiment.ExperimentResult,
+    large_init_result: experiment.ExperimentResult,
+    residual_result: experiment.ExperimentResult,
+    clipping_demo: experiment.ClippingDemo,
+) -> None:
+    data_seed = experiment.derive_data_seed(experiment.DEFAULT_SEED)
+    assert data_seed == experiment.DEFAULT_DATA_SEED == 66
+    init_seeds = set(
+        range(
+            experiment.DEFAULT_SEED,
+            experiment.DEFAULT_SEED + experiment.NUM_LAYERS,
+        )
+    )
+    assert data_seed not in init_seeds
+
+    assert (
+        sigmoid_result.data_seed
+        == large_init_result.data_seed
+        == residual_result.data_seed
+        == clipping_demo.data_seed
+        == data_seed
+    )
+
+    inputs, target = experiment.make_inputs(seed=data_seed)
+    batch_size, dim = inputs.shape
+    weight_stds = {
+        "mlp_sigmoid": math.sqrt(2.0 / (dim + dim)),
+        "mlp_large_init": experiment.LARGE_INIT_STD,
+        "pre_rmsnorm_residual": experiment.RESIDUAL_INIT_SCALE / math.sqrt(dim),
+    }
+    for group_name, weight_std in weight_stds.items():
+        model = experiment.build_model(group_name, seed=experiment.DEFAULT_SEED)
+        first_weight = experiment.get_layer_linears(model)[0].weight.detach()
+
+        generator = torch.Generator(device="cpu").manual_seed(experiment.DEFAULT_SEED)
+        expected = torch.randn(first_weight.shape, generator=generator) * weight_std
+        assert torch.equal(first_weight, expected)
+
+        assert not torch.equal(first_weight[:batch_size], inputs * weight_std)
+        assert not torch.equal(
+            first_weight[batch_size : 2 * batch_size], target * weight_std
+        )
 
 
 def test_mlp_sigmoid_shows_vanishing_gradients(

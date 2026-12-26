@@ -27,6 +27,7 @@ NUM_LAYERS = 24
 HIDDEN_DIM = 32
 BATCH_SIZE = 8
 DEFAULT_SEED = 42
+DEFAULT_DATA_SEED = DEFAULT_SEED + NUM_LAYERS
 DEFAULT_MAX_NORM = 1.0
 KEY_LAYERS: tuple[int, ...] = (1, 6, 12, 18, 24)
 VALID_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
@@ -46,6 +47,16 @@ RESIDUAL_INIT_SCALE = 0.25
 CLIP_DEMO_LAYERS = 2
 CLIP_DEMO_STD = 1.5
 CLIP_DEMO_TARGET_SCALE = 100.0
+
+
+def derive_data_seed(seed: int, num_layers: int = NUM_LAYERS) -> int:
+    """派生与模型初始化不重叠的数据种子。
+
+    第 offset 层（0 起）的权重使用 seed + offset，共占用
+    seed .. seed + num_layers - 1；因此输入/目标使用 seed + num_layers，
+    避免与初始化逐元素复用同一段随机序列。
+    """
+    return seed + num_layers
 
 
 def resolve_device(
@@ -178,12 +189,12 @@ def build_model(
 
 def make_inputs(
     *,
-    seed: int = DEFAULT_SEED,
+    seed: int = DEFAULT_DATA_SEED,
     batch_size: int = BATCH_SIZE,
     dim: int = HIDDEN_DIM,
     device: str | torch.device = "cpu",
 ) -> tuple[Tensor, Tensor]:
-    """生成固定且可复现的输入与回归目标。"""
+    """生成固定且可复现的输入与回归目标（默认使用独立数据种子）。"""
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed)
     inputs = torch.randn(batch_size, dim, generator=generator)
@@ -299,6 +310,7 @@ class ExperimentResult:
     stats: LayerGradStats
     loss: float
     device: str
+    data_seed: int
 
 
 def run_gradient_experiment(
@@ -312,6 +324,7 @@ def run_gradient_experiment(
 ) -> ExperimentResult:
     """构建模型，执行一次前向与反向传播，返回梯度统计。"""
     torch_device = torch.device(device)
+    data_seed = derive_data_seed(seed, num_layers)
     seed_everything(seed)
     model = build_model(
         model_name,
@@ -321,7 +334,7 @@ def run_gradient_experiment(
         device=torch_device,
     )
     inputs, target = make_inputs(
-        seed=seed,
+        seed=data_seed,
         batch_size=batch_size,
         dim=dim,
         device=torch_device,
@@ -337,6 +350,7 @@ def run_gradient_experiment(
         stats=stats,
         loss=float(loss.detach().item()),
         device=str(torch_device),
+        data_seed=data_seed,
     )
 
 
@@ -359,6 +373,7 @@ class ClippingDemo:
 
     finite_large: ClippingScenario
     overflow: ClippingScenario
+    data_seed: int
 
 
 def _run_clipping_scenario(
@@ -397,9 +412,10 @@ def run_clipping_demo(
     if max_norm <= 0:
         raise ValueError("max_norm 必须为正数")
     torch_device = torch.device(device)
+    data_seed = derive_data_seed(seed, NUM_LAYERS)
     seed_everything(seed)
     inputs, target = make_inputs(
-        seed=seed,
+        seed=data_seed,
         batch_size=batch_size,
         dim=dim,
         device=torch_device,
@@ -455,7 +471,11 @@ def run_clipping_demo(
         pre_has_nonfinite=pre_has_nonfinite,
         post_has_nonfinite=post_has_nonfinite,
     )
-    return ClippingDemo(finite_large=finite_large, overflow=overflow)
+    return ClippingDemo(
+        finite_large=finite_large,
+        overflow=overflow,
+        data_seed=data_seed,
+    )
 
 
 def format_scalar(value: float) -> str:
